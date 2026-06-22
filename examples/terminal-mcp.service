@@ -1,0 +1,17 @@
+[Unit]
+Description=Terminal MCP Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/terminal-mcp/env
+WorkingDirectory=/opt/terminal-mcp
+ExecStart=/opt/terminal-mcp/.venv/bin/python /opt/terminal-mcp/server.py
+Restart=on-failure
+RestartSec=5
+User=root
+Group=root
+
+[Install]
+WantedBy=multi-user.target
