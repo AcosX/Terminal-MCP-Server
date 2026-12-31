@@ -1,8 +1,10 @@
 import asyncio
 import base64
+import codecs
 import json
 import logging
 import os
+import signal
 import socket
 import time
 from pathlib import Path
@@ -197,11 +199,69 @@ class CommandResult(BaseModel):
     truncated: bool = False
 
 
-def _truncate(data: bytes) -> tuple[str, bool]:
-    truncated = len(data) > MAX_OUTPUT_BYTES
-    if truncated:
-        data = data[:MAX_OUTPUT_BYTES]
-    return data.decode("utf-8", errors="replace"), truncated
+class _Output:
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.total = 0
+
+    async def drain(self, stream: asyncio.StreamReader) -> None:
+        # Keep draining after the limit so neither pipe can block the command.
+        while chunk := await stream.read(64 * 1024):
+            self.total += len(chunk)
+            remaining = MAX_OUTPUT_BYTES - len(self.data)
+            if remaining > 0:
+                self.data.extend(chunk[:remaining])
+
+    def result(self) -> tuple[str, bool]:
+        truncated = self.total > len(self.data)
+        # A non-final decode leaves an incomplete trailing character unconsumed.
+        text, _ = codecs.utf_8_decode(self.data, "replace", not truncated)
+        if "\ufffd" in text:
+            # Replacing malformed input can itself expand the encoded output.
+            encoded = text.encode("utf-8")
+            if len(encoded) > MAX_OUTPUT_BYTES:
+                return encoded[:MAX_OUTPUT_BYTES].decode("utf-8", "ignore"), True
+        return text, truncated
+
+
+async def _start_command(
+    command: str, workdir: Path, stdout: _Output, stderr: _Output
+) -> tuple[asyncio.subprocess.Process, list[asyncio.Task]]:
+    proc = await asyncio.create_subprocess_exec(
+        "/bin/bash",
+        "-lc",
+        command,
+        cwd=str(workdir),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    return proc, [
+        asyncio.create_task(proc.wait()),
+        asyncio.create_task(stdout.drain(proc.stdout)),
+        asyncio.create_task(stderr.drain(proc.stderr)),
+    ]
+
+
+async def _stop_command(start: asyncio.Task) -> None:
+    try:
+        proc, tasks = await start
+    except Exception:
+        # The launch error is already propagated by the caller.
+        return
+
+    # The shell may already have exited while its descendants still hold pipes.
+    for sig, grace in ((signal.SIGTERM, 0.25), (signal.SIGKILL, 1.0)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+        await asyncio.wait(tasks, timeout=grace)
+
+    # A pipe can stay open beyond the lifetime of the entire process group.
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _audit(record: dict[str, Any]) -> None:
@@ -393,33 +453,39 @@ async def run_command(
         raise ValueError(f"cwd does not exist or is not a directory: {cwd}")
 
     started = time.monotonic()
-    proc = await asyncio.create_subprocess_exec(
-        "/bin/bash",
-        "-lc",
-        command,
-        cwd=str(workdir),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-
-    timed_out = False
+    stdout, stderr = _Output(), _Output()
+    # Preserve the process handle even if cancellation races with startup.
+    start = asyncio.create_task(_start_command(command, workdir, stdout, stderr))
+    finished = False
     try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        timed_out = True
-        proc.kill()
-        stdout_bytes, stderr_bytes = await proc.communicate()
+        proc, tasks = await asyncio.shield(start)
+        done, pending = await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_EXCEPTION)
+        for task in done:
+            task.result()
+        finished = not pending
+    finally:
+        if not finished:
+            cleanup = asyncio.create_task(_stop_command(start))
+            # Repeated cancellations must not interrupt escalation or reaping.
+            cancelled = None
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            if cancelled is not None:
+                raise cancelled
 
     duration_ms = int((time.monotonic() - started) * 1000)
-    stdout, stdout_truncated = _truncate(stdout_bytes)
-    stderr, stderr_truncated = _truncate(stderr_bytes)
+    stdout_text, stdout_truncated = stdout.result()
+    stderr_text, stderr_truncated = stderr.result()
     result = CommandResult(
         command=command,
         cwd=str(workdir),
         exit_code=proc.returncode if proc.returncode is not None else -1,
-        stdout=stdout,
-        stderr=stderr,
-        timed_out=timed_out,
+        stdout=stdout_text,
+        stderr=stderr_text,
+        timed_out=not finished,
         duration_ms=duration_ms,
         hostname=socket.gethostname(),
         truncated=stdout_truncated or stderr_truncated,
@@ -432,10 +498,10 @@ async def run_command(
             "cwd": str(workdir),
             "timeout_seconds": timeout,
             "exit_code": result.exit_code,
-            "timed_out": timed_out,
+            "timed_out": result.timed_out,
             "duration_ms": duration_ms,
-            "stdout_bytes": len(stdout_bytes),
-            "stderr_bytes": len(stderr_bytes),
+            "stdout_bytes": stdout.total,
+            "stderr_bytes": stderr.total,
             "auth": _safe_auth_audit(ctx, claims),
         }
     )
